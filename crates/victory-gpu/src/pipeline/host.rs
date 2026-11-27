@@ -456,6 +456,28 @@ impl HostPipeline {
             }
         }
         let host = host()?;
+        // A console compute program runs in waves of 64. Where the translator
+        // cannot split one into 32-lane halves it keeps `WaveSize(64)`, and a
+        // device whose waves are at most 32 lanes refuses that pipeline with a
+        // bare `E_INVALIDARG` — which reads like a driver fault rather than the
+        // console width it is (#9). Name it before asking the device.
+        if compute.is_some()
+            && let Some((cs, _)) = stages.first()
+            && let Some(wave) = cs
+                .translated()
+                .and_then(|t| victory_shader::dxbc::wave_size(&t.host.dxil))
+        {
+            let host_wave = victory_shader::emit::host_settings()[0];
+            if host_wave != 0 && wave > host_wave {
+                tracing::warn!(
+                    ?shaders,
+                    wave,
+                    host_wave,
+                    "no host pipeline: the compute program asks for wider waves than the host runs"
+                );
+                return None;
+            }
+        }
 
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.

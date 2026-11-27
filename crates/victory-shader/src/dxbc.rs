@@ -113,6 +113,20 @@ impl<'a> Container<'a> {
     }
 }
 
+/// The wave size a container asks its pipeline to run at, when it asks for
+/// one. `PSV0` names the minimum and maximum lanes a program runs at, equal
+/// for a program translated with `WaveSize(n)`; one that leaves the width to
+/// the device names 0 and `u32::MAX` and gets `None`.
+pub fn wave_size(container: &[u8]) -> Option<u32> {
+    let c = Container::parse(container).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    // The runtime info follows its own size word: flags and the rest first,
+    // the minimum and maximum wave lanes 16 and 20 bytes in.
+    let min = u32::from_le_bytes(psv.get(20..24)?.try_into().ok()?);
+    let max = u32::from_le_bytes(psv.get(24..28)?.try_into().ok()?);
+    (min > 0 && min == max).then_some(min)
+}
+
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
     data.get(at..at + 2)
         .map(|b| u16::from_le_bytes(b.try_into().expect("2 bytes")))
@@ -168,6 +182,26 @@ mod tests {
         assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
         assert_eq!(c.part(FourCC::HASH).unwrap().data.len(), 20);
         assert!(c.part(FourCC::DXIL).is_none());
+    }
+
+    #[test]
+    fn reads_the_wave_size_a_container_asks_for() {
+        let psv = |min: u32, max: u32| {
+            let mut info = vec![0u8; 48];
+            info[16..20].copy_from_slice(&min.to_le_bytes());
+            info[20..24].copy_from_slice(&max.to_le_bytes());
+            let mut body = 48u32.to_le_bytes().to_vec();
+            body.extend_from_slice(&info);
+            build(&[(FourCC::PSV0, &body)])
+        };
+        // A console compute program that keeps its 64-lane waves.
+        assert_eq!(wave_size(&psv(64, 64)), Some(64));
+        // Translated for 32-lane host waves.
+        assert_eq!(wave_size(&psv(32, 32)), Some(32));
+        // What the device runs at, whatever that is.
+        assert_eq!(wave_size(&psv(0, u32::MAX)), None);
+        // No `PSV0` at all names nothing.
+        assert_eq!(wave_size(&build(&[(FourCC::SFI0, &[0; 8])])), None);
     }
 
     #[test]
