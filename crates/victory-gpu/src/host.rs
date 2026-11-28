@@ -5149,6 +5149,48 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    // Back to the common state, here and not by decay: a
+                    // buffer decays only when a submission's execution on the
+                    // card ends, and until then the debug layer keeps the
+                    // state this list left. A copy read as a source by the
+                    // relay's fetch, or hashed above, kept the next list
+                    // warning of COPY_DEST ("invalid for use as a source
+                    // buffer", "as a root shader resource"). From COMMON both
+                    // promotions (copy source, shader read) are free, and so
+                    // is the next send's copy destination.
+                    let sends = own.as_ref().map(send::Own::ends);
+                    let mut ended: Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_BARRIER)> = Vec::new();
+                    for (i, (shadow, ranges)) in dirty.iter().enumerate() {
+                        let state = if shadow.card_has_before() {
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        } else if let Some(sends) = &sends {
+                            match sends.get(i).copied().flatten() {
+                                Some(state) => state,
+                                None => continue,
+                            }
+                        } else if !ranges.is_empty() {
+                            D3D12_RESOURCE_STATE_COPY_DEST
+                        } else {
+                            continue;
+                        };
+                        let raw = shadow.buffer.as_raw() as usize;
+                        let barrier = transition(&shadow.buffer, state, D3D12_RESOURCE_STATE_COMMON);
+                        // Two views of one title buffer can share it; what
+                        // the list left is what the last barrier says, and a
+                        // hash read is after every copy.
+                        match ended.iter_mut().find(|(r, _, _)| *r == raw) {
+                            Some((_, was, bar)) if *was != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE => {
+                                *was = state;
+                                *bar = barrier;
+                            }
+                            Some(_) => {}
+                            None => ended.push((raw, state, barrier)),
+                        }
+                    }
+                    let ended: Vec<D3D12_RESOURCE_BARRIER> = ended.into_iter().map(|(_, _, b)| b).collect();
+                    if !ended.is_empty() {
+                        list.ResourceBarrier(&ended);
+                    }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -5485,6 +5527,9 @@ impl Host {
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
             f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            if let Some((buffer, ..)) = &f.buffer {
+                name(buffer, || "what shaders wrote to the card's memory, fetched".into());
+            }
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -5506,8 +5551,23 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                let mut read: Vec<&ID3D12Resource> = Vec::new();
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
+                    if !read.iter().any(|b| b.as_raw() == shadow.buffer.as_raw()) {
+                        read.push(&shadow.buffer);
+                    }
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                }
+                // The copies promoted them to COPY_SOURCE; say they are back
+                // in the common state when the list is done, so the next
+                // list's use (a title read, a send) needs no transition of
+                // ours and the debug layer keeps no stale state.
+                if !read.is_empty() {
+                    let done: Vec<D3D12_RESOURCE_BARRIER> = read
+                        .iter()
+                        .map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
+                        .collect();
+                    list.ResourceBarrier(&done);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5803,6 +5863,9 @@ impl Host {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
                 work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                if let Some((buffer, ..)) = &work.fetched {
+                    name(buffer, || "what shaders wrote to the card's memory, fetched (back)".into());
+                }
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -5815,8 +5878,20 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let mut read: Vec<&ID3D12Resource> = Vec::new();
                     for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        let shadow = &plan.ranges[i].shadow;
+                        if !read.iter().any(|b| b.as_raw() == shadow.buffer.as_raw()) {
+                            read.push(&shadow.buffer);
+                        }
+                        list.CopyBufferRegion(fetched, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
+                    }
+                    if !read.is_empty() {
+                        let done: Vec<D3D12_RESOURCE_BARRIER> = read
+                            .iter()
+                            .map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
+                            .collect();
+                        list.ResourceBarrier(&done);
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);

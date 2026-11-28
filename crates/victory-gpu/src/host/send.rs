@@ -355,6 +355,21 @@ impl Own {
         (&self.memory.buffer, self.used)
     }
 
+    /// The state each copy leaves its buffer in after [`Own::record`], in
+    /// `dirty`'s order (`None`: it wrote nothing, the buffer is untouched).
+    /// A copy with a "before" is hashed after the sends, which leaves it
+    /// readable; the caller says so instead ([`Shadow::card_has_before`]).
+    pub(super) fn ends(&self) -> Vec<Option<D3D12_RESOURCE_STATES>> {
+        let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        self.copies
+            .iter()
+            .map(|c| {
+                (!c.runs.is_empty() || c.pairs.1 > 0).then_some(if c.pairs.1 > 0 { write } else { dest })
+            })
+            .collect()
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.

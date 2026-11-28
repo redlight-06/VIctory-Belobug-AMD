@@ -241,6 +241,13 @@ impl HostList {
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        // The read above left the one buffer a copy source;
+                        // the copy back into it needs it as a destination.
+                        self.list.ResourceBarrier(&[transition(
+                            &to.buffer,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
@@ -254,6 +261,19 @@ impl HostList {
             },
             (None, None) => return false,
         }
+        // Back to the common state, as the rest of the list expects of a
+        // title buffer: the copy promoted it to COPY_DEST, and this list's
+        // later draws read it, and the check list at its end reads it as a
+        // shader resource, which the debug layer reports otherwise (until
+        // the call is done there is no decay). From COMMON every use is a
+        // free promotion again.
+        unsafe {
+            self.list.ResourceBarrier(&[transition(
+                &to.buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )])
+        };
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
