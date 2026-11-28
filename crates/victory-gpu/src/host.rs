@@ -2924,14 +2924,16 @@ fn relay_exact() -> bool {
 }
 
 /// Whether the pieces the relay fetches from the card's memory come over the
-/// card's copy queue (`VICTORY_RELAY_COPY=1`) and not over the queue that
-/// draws.
+/// card's copy queue (the default) and not over the queue that draws;
+/// `VICTORY_RELAY_COPY=0`: as before.
 ///
 /// On the drawing queue a fetch runs behind whatever was sent meanwhile,
 /// and with the relay that is most of a frame: the thread that lands flights
 /// stood 48 ms of a 120 ms frame waiting for seven fetches of 94 MB in all,
 /// a few milliseconds of copying, and everything that waits for a landing
 /// (the title's fences, reads of memory flights may write) waited with it.
+/// (In the prison's first scene, that was 215 ms of a 630 ms frame: 2.1
+/// compared with 1.6 fps over 24 minutes, run34.)
 ///
 /// What changes: the fetch runs when its flights are done and beside later
 /// submissions, so of the sends of title bytes it is only known to have run
@@ -2941,7 +2943,7 @@ fn relay_exact() -> bool {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_none_or(|v| v != "0"))
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -7406,7 +7408,10 @@ impl HostList {
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
             // into this one.
-            if crate::pool::on() && *first_upload {
+            // (Only a placed texture is aliased: a committed or reserved one
+            // closes the list with E_INVALIDARG, as the full card's reuploads
+            // found — run33.)
+            if crate::pool::on() && *first_upload && copy.placed {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
