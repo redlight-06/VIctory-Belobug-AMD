@@ -180,6 +180,8 @@ pub(crate) struct Piece {
     block: usize,
     start: u64,
     len: u64,
+    /// From a block in the PC's memory ([`SPILLED`]), for a full card.
+    spilled: bool,
 }
 
 struct Block<B> {
@@ -206,11 +208,19 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Its blocks are in the PC's memory, not the card's ([`SPILLED`]): the
+    /// pieces cut here say so, so that they go back to this pool.
+    spilled: bool,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, spilled: false }
+    }
+
+    /// The same for blocks in the PC's memory ([`SPILLED`]).
+    const fn in_system_memory(most: usize) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, spilled: true }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -277,7 +287,7 @@ impl<B: Clone> Pool<B> {
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
-        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+        Some((Piece { block: i, start, len, spilled: self.spilled }, block.memory.clone(), again))
     }
 
     /// A new block from `make`, unless one was refused less than 500 ms ago
@@ -363,13 +373,50 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Bytes of the pieces textures hold now.
-static HELD: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the pieces textures hold now: in the card's memory, then in the
+/// PC's ([`SPILLED`]).
+static HELD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD[0].load(Ordering::Relaxed))
+}
+
+/// Blocks of host textures in the PC's memory, made when the card is full
+/// (`VICTORY_TEXTURE_SPILL=0`: never, and they wait as before): a texture
+/// sampled from there is read over PCIe, which is slow but shows it. At most
+/// one empty block stays.
+static SPILLED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::in_system_memory(1));
+
+/// Whether host textures may still be made in the PC's memory when the card
+/// has no room (`VICTORY_TEXTURE_SPILL=0`: no), and the most bytes they take
+/// there (`VICTORY_TEXTURE_SPILL_MB`, 1,024; 0: none).
+fn spill_options() -> (bool, u64) {
+    static OPTIONS: std::sync::OnceLock<(bool, u64)> = std::sync::OnceLock::new();
+    *OPTIONS.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEXTURE_SPILL").is_none_or(|v| v != "0");
+        let mb = std::env::var("VICTORY_TEXTURE_SPILL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(1024, |mb| mb.min(8192));
+        (on, mb << 20)
+    })
+}
+
+/// Whether the queue may make host copies the card has no room for: textures
+/// then go to blocks in the PC's memory ([`SPILLED`]) while their bytes there
+/// are under the cap. Asked by the queue (`draw.rs` `heap_textures`) in place
+/// of its refusal.
+pub(crate) fn spilling() -> bool {
+    let (on, cap) = spill_options();
+    on && HELD[1].load(Ordering::Relaxed) < cap
+}
+
+/// Blocks of spilled texture memory, in MiB, for the memory line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn spill_memory() -> u64 {
+    lock(&SPILLED).blocks() as u64 * (BLOCK >> 20)
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -460,8 +507,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            let part = gone.piece.spilled as usize;
+            HELD[part].fetch_sub(gone.piece.len, Ordering::Relaxed);
+            let pool = if gone.piece.spilled { &SPILLED } else { &TEXTURES };
+            lock(pool).give(gone.piece, now());
         }
         left
     }
@@ -639,6 +688,49 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+/// A block of texture memory: on the card, or in the PC's when `spill`.
+fn make_block(device: &ID3D12Device, spill: bool) -> Option<ID3D12Heap> {
+    // (Spilling only while the PC has memory to give: a block taken from it
+    // would otherwise be paid for by the page file.)
+    if spill && crate::host::available_physical_ram().is_some_and(|free| free < (1 << 30) + BLOCK) {
+        tracing::info!("the PC is short of memory: no more spilled texture blocks");
+        return None;
+    }
+    let properties = if spill {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+    };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: properties,
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+            | if spill { D3D12_HEAP_FLAG_NONE } else { crate::host::not_resident() },
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    // (`MakeResident` and the wait for the mapping are for the card's memory.)
+    if let Some(h) = &heap
+        && !spill
+        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+    {
+        tracing::warn!(error = %e, "a block of texture memory is not resident");
+        return None;
+    }
+    heap
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -667,60 +759,78 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
+    // The card's memory first: a free piece of a block already made needs no
+    // room from the budget. A block is only made while the queue's rule
+    // (`crate::resource::room`) says the card has room.
+    // (Asked before the pool is locked: `room_lately` reads it.)
+    let room = crate::resource::room_lately();
+    let local = {
+        let mut pool = lock(&TEXTURES);
+        pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+            // A block of the card's only while there is room for it, or when
+            // nothing can spill in its place (then as before).
+            if !room && spilling() {
+                return None;
+            }
+            make_block(device, false)
+        })
+    };
+    // No piece on the card, and no room for a block: one in the PC's memory,
+    // while [`spilling`] allows it.
+    let taken = local.or_else(|| {
+        if !spilling() {
             return None;
         }
-        heap
-    })?;
+        let made = lock(&SPILLED).take(info.SizeInBytes, info.Alignment.max(1), now(), || make_block(device, true));
+        if made.is_some() {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!(
+                    "the card is full: textures spill into the PC's memory (VICTORY_TEXTURE_SPILL=0: no), {} MB at most",
+                    spill_options().1 >> 20
+                );
+            }
+        }
+        made
+    });
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = taken?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
+            HELD[piece.spilled as usize].fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
-                where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
-                crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
-                    let (submission, since) = block.unwrap_or_default();
-                    format!(
-                        "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
-                        piece.start,
-                        piece.len,
-                        piece.block,
-                        heap.as_raw() as usize,
-                        now().saturating_sub(since) as f64 / 1e3,
-                        crate::host::submissions()
-                    )
-                });
+                // (The card's accounting is for blocks of the card's memory.)
+                if !piece.spilled {
+                    where_the_card_reads(&heap, &made, piece);
+                    crate::book::block(&heap, &made, piece.start, BLOCK);
+                    crate::book::note(made.as_raw() as usize, || {
+                        let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                        let (submission, since) = block.unwrap_or_default();
+                        format!(
+                            "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
+                            piece.start,
+                            piece.len,
+                            piece.block,
+                            heap.as_raw() as usize,
+                            now().saturating_sub(since) as f64 / 1e3,
+                            crate::host::submissions()
+                        )
+                    });
+                }
             }
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            let pool = if piece.spilled { &SPILLED } else { &TEXTURES };
+            lock(pool).give(piece, now());
             None
         }
     }
@@ -729,6 +839,24 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pieces of a pool of the PC's memory say so, so that the owner's
+    /// release gives them back to that pool and not to the card's.
+    #[test]
+    fn pieces_of_a_spilled_pool_say_so() {
+        let mut pool: Pool<u32> = Pool::in_system_memory(1);
+        let (piece, _, again) = pool.take(4096, 512, 0, || Some(1)).expect("a piece");
+        assert!(piece.spilled);
+        assert!(!again);
+        pool.give(piece, 0);
+        pool.reclaim(REST, 1, true);
+        let (piece, _, again) = pool.take(4096, 512, REST, || Some(1)).expect("the piece again");
+        assert!(piece.spilled);
+        assert!(again);
+        let mut local: Pool<u32> = Pool::new(1);
+        let (piece, _, _) = local.take(4096, 512, 0, || Some(1)).expect("a piece");
+        assert!(!piece.spilled);
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
