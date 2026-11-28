@@ -697,9 +697,14 @@ fn make_block(device: &ID3D12Device, spill: bool) -> Option<ID3D12Heap> {
         return None;
     }
     let properties = if spill {
+        // (Not `UNKNOWN`: the host refuses a custom heap whose page property
+        // is unknown, `E_INVALIDARG` (asked on this host, 2026-11-28:
+        // `NOT_AVAILABLE`, `WRITE_BACK` and `WRITE_COMBINE` are accepted).
+        // A spilled block is only read by the card, so it is not available
+        // to the CPU.)
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
             MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
             CreationNodeMask: 1,
             VisibleNodeMask: 1,
@@ -1024,6 +1029,23 @@ mod tests {
         assert!(held >= before);
         drop(made);
         assert_eq!(crate::host::references(&heap), before);
+    }
+
+    /// A block of the PC's memory is one the host makes. `make_block`'s
+    /// description for a spilled block was written from the documentation
+    /// and could not be tried in a run while the card had room (run 20 never
+    /// spilled a block), so it is tried here on this host's device.
+    #[test]
+    #[ignore = "makes a 64 MiB heap on the host GPU; run with --ignored"]
+    fn a_block_in_the_pcs_memory_is_one_the_host_makes() {
+        let Some(host) = crate::host::host() else { return };
+        // (The description first said `D3D12_CPU_PAGE_PROPERTY_UNKNOWN`, which
+        // the host refuses with `E_INVALIDARG`; it now says `NOT_AVAILABLE`.)
+        let block = make_block(&host.device, true);
+        // SAFETY: plain query.
+        let removed = unsafe { host.device.GetDeviceRemovedReason() };
+        assert!(removed.is_ok(), "the host lost its device making a spilled block: {removed:?}");
+        assert!(block.is_some(), "the host refused a spilled texture block");
     }
 
     /// A pooled texture's piece comes back when its last reference goes, not
