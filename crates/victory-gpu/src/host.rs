@@ -7025,29 +7025,124 @@ impl HostList {
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
+        let mut at = "the allocator's reset";
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(self, list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
+            allocator
+                .Reset()
+                .and_then(|()| {
+                    at = "the list's reset";
+                    list.Reset(allocator, None)
+                })
+                .map(|()| {
+                    at = "the aliasing barriers";
+                    if !aliasing.is_empty() {
+                        list.ResourceBarrier(&aliasing);
+                    }
+                })
+                .map(|()| {
+                    at = "the barriers into the copy state";
+                    if !to_copy.is_empty() {
+                        list.ResourceBarrier(&to_copy);
+                    }
+                })
+                .map(|()| {
+                    at = "the twins' copies";
+                    for (depth, twin, colour) in &syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                })
+                .map(|()| {
+                    at = "an upload's copies";
+                    for (upload, _) in uploads {
+                        upload.record(self, list);
+                    }
+                })
+                .map(|()| {
+                    at = "the barriers back to the lists' states";
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(&barriers);
+                    }
+                })
+                .and_then(|()| {
+                    at = "the list's close";
+                    list.Close()
+                })
         };
         if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+            // What was recorded, for the failure that names no command: the
+            // uploads' sources and destinations are the ones that can be
+            // refused (a footprint past its texture's).
+            let listed: Vec<String> = uploads
+                .iter()
+                .map(|(upload, first)| {
+                    let (memory, bytes) = upload.memory();
+                    format!(
+                        "{memory:#x}+{bytes:#x} into {:#x}{}",
+                        std::sync::Arc::as_ptr(&upload.copy) as usize,
+                        if *first { " (first)" } else { "" }
+                    )
+                })
+                .collect();
+            // Which part the host refuses, if one: the arrays of barriers
+            // each in a list of its own, then every upload in one (`Close` is
+            // where a repeated subresource, or a footprint past what its
+            // texture or staging buffer holds, is reported).
+            let mut refused = None;
+            let mut probed = 0usize;
+            let mut arrays: Vec<String> = Vec::new();
+            if let Some((allocator, list)) = host().and_then(|h| h.make_prelude()) {
+                for (name, set) in [("aliasing", &aliasing), ("to copy", &to_copy), ("back", &barriers)] {
+                    // SAFETY: a prelude of ours, sent nowhere.
+                    if unsafe { allocator.Reset().is_err() || list.Reset(&allocator, None).is_err() } {
+                        arrays.push(format!("{name}: no list"));
+                        continue;
+                    }
+                    if !set.is_empty() {
+                        // SAFETY: as above; the resources are live.
+                        unsafe { list.ResourceBarrier(set) };
+                    }
+                    // SAFETY: as above.
+                    let closed = unsafe { list.Close() }.is_ok();
+                    arrays.push(format!("{name}: {}", if closed { "ok" } else { "refused" }));
+                }
+                for (i, (upload, _)) in uploads.iter().enumerate() {
+                    // SAFETY: a prelude of ours, sent nowhere.
+                    if unsafe { allocator.Reset().is_err() || list.Reset(&allocator, None).is_err() } {
+                        break;
+                    }
+                    upload.record(self, &list);
+                    probed += 1;
+                    // SAFETY: as above.
+                    if unsafe { list.Close() }.is_err() {
+                        refused = Some(i);
+                        break;
+                    }
+                }
+            }
+            let refusal = refused.map(|i| {
+                let (upload, _) = &uploads[i];
+                let (memory, bytes) = upload.memory();
+                // SAFETY: a live texture of ours.
+                let desc = unsafe { upload.copy.texture.GetDesc() };
+                format!(
+                    "; the host refused upload {i} of {}: memory {memory:#x}+{bytes:#x}, texture {}x{}x{}, {} mips, format {}",
+                    uploads.len(),
+                    desc.Width,
+                    desc.Height,
+                    desc.DepthOrArraySize,
+                    desc.MipLevels,
+                    desc.Format.0
+                )
+            });
+            fail(format_args!(
+                "a host state prelude did not record ({e}; at {at}: {} aliasing, {} to copy, {} twins, {} barriers, {probed} uploads probed {arrays:?}{}{})",
+                aliasing.len(),
+                to_copy.len(),
+                syncs.len(),
+                barriers.len(),
+                refusal.unwrap_or_default(),
+                if refused.is_none() { format!("; uploads {listed:?}") } else { String::new() }
+            ));
         }
         list.cast().ok()
     }
