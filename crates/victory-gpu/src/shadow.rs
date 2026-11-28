@@ -5326,17 +5326,22 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
-/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
+/// The grid the windows of asks with a length are cut on, in bytes: 1 MiB
+/// unless `VICTORY_WINDOW_KB` names another power of two (64 KiB to 4 MiB;
+/// 4096 is the grid every window had before).
+///
 /// A window is the PC's memory, all of it, however little of it is read:
 /// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
-/// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
-/// window ends nearer to what is read. An ask without a length keeps the
-/// 4 MiB grid whatever is set: a root view reads from its address to its
-/// window's end, and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// asked for in them lay within 1.6 GB; the memory line of run 11 named
+/// 3,424 MB of windows of which 1,692 MB had never been asked for. On a
+/// grid of 1 MiB the waste at the ends of a window is at most 1 MiB, and
+/// the asks there averaged 2.1 MB, so a smaller grid buys little more.
+/// An ask without a length keeps the 4 MiB grid whatever is set: a root
+/// view reads from its address to its window's end, and mesh streams bound
+/// that way reach megabytes.
+/// The same memory asked for with different ranges now lies in more than
+/// one window, and is copied once for each: `VICTORY_WINDOW_KB=4096` puts
+/// it back as it was.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
@@ -5345,12 +5350,17 @@ fn window() -> u64 {
     })
 }
 
+/// The grid of windows of asks with a length when `VICTORY_WINDOW_KB` is
+/// not set (run 11: 1,692 MB of the 3,424 MB in windows was never asked
+/// for on the 4 MiB one).
+const DEFAULT_GRID: u64 = 1 << 20;
+
 /// The window grid in bytes for a setting in KiB: a power of two from
-/// 64 KiB to 4 MiB, 4 MiB for anything else.
+/// 64 KiB to 4 MiB, [`DEFAULT_GRID`] for anything else.
 fn grid(kb: Option<u64>) -> u64 {
     match kb {
         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
-        _ => WINDOW,
+        _ => DEFAULT_GRID,
     }
 }
 
@@ -5721,8 +5731,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        DEFAULT_GRID, WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail,
+        resolve_card_limits, tail_of, window_of, window_victims,
     };
 
     #[test]
@@ -5848,18 +5858,18 @@ mod window_tests {
     /// leaves the grid as it was.
     #[test]
     fn the_grid_is_a_power_of_two_or_the_default() {
-        assert_eq!(grid(None), WINDOW);
+        assert_eq!(grid(None), DEFAULT_GRID);
         assert_eq!(grid(Some(4096)), WINDOW);
         assert_eq!(grid(Some(1024)), 1 << 20);
         assert_eq!(grid(Some(256)), 256 << 10);
         assert_eq!(grid(Some(64)), 64 << 10);
         for bad in [0, 32, 100, 1000, 8192] {
-            assert_eq!(grid(Some(bad)), WINDOW, "{bad}");
+            assert_eq!(grid(Some(bad)), DEFAULT_GRID, "{bad}");
         }
     }
 
-    /// A window holds its ask and is cut on the grid; on the default grid
-    /// it is the window there always was.
+    /// A window holds its ask and is cut on the grid; the 4 MiB grid gives
+    /// the window there always was.
     #[test]
     fn windows_hold_their_ask_on_the_grid() {
         let (address, end) = (0xd_1234_5678u64, 0xd_1234_5678u64 + 0x9000);
