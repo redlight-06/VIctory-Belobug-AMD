@@ -580,14 +580,14 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
+            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false))
         })
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
+        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
         plane,
@@ -1178,6 +1178,10 @@ pub(crate) struct HostTexture {
     pub(crate) base: u32,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
+    /// Cut from a block of the pool (`crate::pool`): a placed resource, the
+    /// only kind an aliasing barrier may name (a committed one closes the
+    /// list with E_INVALIDARG: the full card's reuploads, run33).
+    pub(crate) placed: bool,
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
@@ -1654,13 +1658,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
             let cut = reserved
                 .as_ref()
+                .map(|(t, _)| t)
                 .zip(crate::host::host())
                 .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
                 tiled = cut;
-                texture = reserved;
+                texture = reserved.map(|(t, _)| t);
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
@@ -1682,9 +1687,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
-        let texture = match texture {
-            Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+        // A texture made as a reserved one above is no placed one: it is
+        // given tiles, and no aliasing barrier may name it.
+        let (texture, placed) = match texture {
+            Some(texture) => (Some(texture), false),
+            None => match host_texture(&r.desc.from_level(base), r.host.state, clear) {
+                Some((texture, placed)) => (Some(texture), placed),
+                None => (None, false),
+            },
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1705,7 +1715,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
+            None => HostTexture::new(texture, state, placed),
         };
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
@@ -2378,7 +2388,11 @@ impl HostTexture {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    fn new(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+        placed: bool,
+    ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -2393,6 +2407,7 @@ impl HostTexture {
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
+            placed,
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
@@ -2420,6 +2435,7 @@ impl HostTexture {
             tiled: Some(tiled),
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            placed: false,
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
@@ -2514,7 +2530,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -2526,7 +2542,7 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2599,7 +2615,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -2651,7 +2667,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|texture| (texture, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made

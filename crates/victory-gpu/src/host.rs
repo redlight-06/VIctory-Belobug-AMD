@@ -2656,14 +2656,16 @@ fn relay_exact() -> bool {
 }
 
 /// Whether the pieces the relay fetches from the card's memory come over the
-/// card's copy queue (`VICTORY_RELAY_COPY=1`) and not over the queue that
-/// draws.
+/// card's copy queue (the default) and not over the queue that draws;
+/// `VICTORY_RELAY_COPY=0`: as before.
 ///
 /// On the drawing queue a fetch runs behind whatever was sent meanwhile,
 /// and with the relay that is most of a frame: the thread that lands flights
 /// stood 48 ms of a 120 ms frame waiting for seven fetches of 94 MB in all,
 /// a few milliseconds of copying, and everything that waits for a landing
 /// (the title's fences, reads of memory flights may write) waited with it.
+/// (In the prison's first scene, that was 215 ms of a 630 ms frame: 2.1
+/// compared with 1.6 fps over 24 minutes, run34.)
 ///
 /// What changes: the fetch runs when its flights are done and beside later
 /// submissions, so of the sends of title bytes it is only known to have run
@@ -2673,7 +2675,7 @@ fn relay_exact() -> bool {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_none_or(|v| v != "0"))
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -6975,7 +6977,10 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
+            // (Only a placed texture is aliased: a committed or reserved one
+            // closes the list with E_INVALIDARG, as the full card's reuploads
+            // found — run33.)
+            if crate::pool::on() && *first_upload && copy.placed {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -7084,39 +7089,46 @@ impl HostList {
                 })
                 .collect();
             // Which part the host refuses, if one: the arrays of barriers
-            // each in a list of its own, then every upload in one (`Close` is
-            // where a repeated subresource, or a footprint past what its
-            // texture or staging buffer holds, is reported).
+            // each in a list of its own, every upload in one, then each
+            // aliasing barrier alone (`Close` is where a repeated subresource,
+            // a footprint past its texture, or a resource the host will not
+            // alias, is reported; a list that failed to close leaves its
+            // allocator unusable, so each probe has a prelude of its own).
             let mut refused = None;
             let mut probed = 0usize;
             let mut arrays: Vec<String> = Vec::new();
-            if let Some((allocator, list)) = host().and_then(|h| h.make_prelude()) {
-                for (name, set) in [("aliasing", &aliasing), ("to copy", &to_copy), ("back", &barriers)] {
-                    // SAFETY: a prelude of ours, sent nowhere.
-                    if unsafe { allocator.Reset().is_err() || list.Reset(&allocator, None).is_err() } {
-                        arrays.push(format!("{name}: no list"));
-                        continue;
-                    }
-                    if !set.is_empty() {
-                        // SAFETY: as above; the resources are live.
-                        unsafe { list.ResourceBarrier(set) };
-                    }
-                    // SAFETY: as above.
-                    let closed = unsafe { list.Close() }.is_ok();
-                    arrays.push(format!("{name}: {}", if closed { "ok" } else { "refused" }));
+            let mut bad_alias = None;
+            let probe = |record: &dyn Fn(&ID3D12GraphicsCommandList)| -> bool {
+                let Some((allocator, list)) = host().and_then(|h| h.make_prelude()) else {
+                    return false;
+                };
+                // SAFETY: a prelude of ours, sent nowhere.
+                if unsafe { allocator.Reset().is_err() || list.Reset(&allocator, None).is_err() } {
+                    return false;
                 }
-                for (i, (upload, _)) in uploads.iter().enumerate() {
-                    // SAFETY: a prelude of ours, sent nowhere.
-                    if unsafe { allocator.Reset().is_err() || list.Reset(&allocator, None).is_err() } {
-                        break;
-                    }
-                    upload.record(self, &list);
-                    probed += 1;
-                    // SAFETY: as above.
-                    if unsafe { list.Close() }.is_err() {
-                        refused = Some(i);
-                        break;
-                    }
+                record(&list);
+                // SAFETY: as above.
+                unsafe { list.Close() }.is_ok()
+            };
+            for (name, set) in [("aliasing", &aliasing), ("to copy", &to_copy), ("back", &barriers)] {
+                let closed = probe(&|l| {
+                    // SAFETY: the probe's list is open, and the resources live.
+                    unsafe { l.ResourceBarrier(set) };
+                });
+                arrays.push(format!("{name}: {}", if closed { "ok" } else { "refused" }));
+            }
+            for (i, (upload, _)) in uploads.iter().enumerate() {
+                probed += 1;
+                if !probe(&|l| upload.record(self, l)) {
+                    refused = Some(i);
+                    break;
+                }
+            }
+            for (i, barrier) in aliasing.iter().enumerate() {
+                // SAFETY: a prelude of ours, sent nowhere.
+                if !probe(&|l| unsafe { l.ResourceBarrier(std::slice::from_ref(barrier)) }) {
+                    bad_alias = Some(i);
+                    break;
                 }
             }
             let refusal = refused.map(|i| {
@@ -7134,14 +7146,31 @@ impl HostList {
                     desc.Format.0
                 )
             });
+            let alias = bad_alias.map(|i| {
+                // The aliasing barriers come in the order of the uploads that
+                // ask for one.
+                match uploads.iter().enumerate().filter(|(_, (upload, first))| *first && upload.copy.placed).nth(i) {
+                    Some((u, (upload, _))) => {
+                        let (memory, bytes) = upload.memory();
+                        // SAFETY: a live texture of ours.
+                        let desc = unsafe { upload.copy.texture.GetDesc() };
+                        format!(
+                            "; the host refused aliasing barrier {i}: upload {u}, memory {memory:#x}+{bytes:#x}, texture {}x{}x{}, {} mips, format {}",
+                            desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0
+                        )
+                    }
+                    None => format!("; the host refused aliasing barrier {i}"),
+                }
+            });
             fail(format_args!(
-                "a host state prelude did not record ({e}; at {at}: {} aliasing, {} to copy, {} twins, {} barriers, {probed} uploads probed {arrays:?}{}{})",
+                "a host state prelude did not record ({e}; at {at}: {} aliasing, {} to copy, {} twins, {} barriers, {probed} uploads probed {arrays:?}{}{}{})",
                 aliasing.len(),
                 to_copy.len(),
                 syncs.len(),
                 barriers.len(),
+                alias.unwrap_or_default(),
                 refusal.unwrap_or_default(),
-                if refused.is_none() { format!("; uploads {listed:?}") } else { String::new() }
+                if refused.is_none() && bad_alias.is_none() { format!("; uploads {listed:?}") } else { String::new() }
             ));
         }
         list.cast().ok()
