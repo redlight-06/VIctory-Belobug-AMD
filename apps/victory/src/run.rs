@@ -395,6 +395,8 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    #[cfg(windows)]
+    poke(&image);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -424,7 +426,6 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);
-    poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -512,23 +513,33 @@ fn timers(base: usize, size: usize) {
     });
 }
 
-/// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
-/// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (the game: 30 s) runs on
-/// through slower frames with its tick flag poked. The address must be
-/// writable title data.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn poke(base: usize, size: usize) {
-    let Ok(list) = std::env::var("VICTORY_POKE") else {
-        return;
-    };
+/// A title that ends itself when its main loop has not ticked for a while
+/// (the game: 30 s) runs on through slower frames with its tick flag poked.
+///
+/// `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at each title+rva
+/// twice a second; the address must be writable title data. With none set,
+/// the one build in [`default_pokes`] is poked: its prologue's prestream
+/// runs past the watchdog on a cold shader cache (thousands of shaders to
+/// translate, textures to upload), and the title would otherwise end the
+/// run with a null write (`0xc0000005` at title+0x23cf683) instead of
+/// finishing the load.
+#[cfg(windows)]
+fn poke(image: &victory_loader::LoadedImage) {
     let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    let pokes: Vec<(usize, u8)> = list
-        .split(',')
-        .filter_map(|p| p.split_once(':'))
-        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
-        .filter(|&(rva, _)| rva < size)
-        .collect();
+    let size = image.info().size_of_image as usize;
+    let pokes: Vec<(usize, u8)> = match std::env::var("VICTORY_POKE") {
+        Ok(list) => list
+            .split(',')
+            .filter_map(|p| p.split_once(':'))
+            .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
+            .filter(|&(rva, _)| rva < size)
+            .collect(),
+        Err(_) => default_pokes(image.info()),
+    };
+    if pokes.is_empty() {
+        return;
+    }
+    let base = image.base();
     std::thread::spawn(move || {
         loop {
             for &(rva, byte) in &pokes {
@@ -538,6 +549,23 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// The pokes a known build needs with no `VICTORY_POKE` set.
+/// `VICTORY_NO_TICK=1` turns them off.
+#[cfg(windows)]
+fn default_pokes(info: &victory_pe::ImageInfo) -> Vec<(usize, u8)> {
+    /// GTA VI 1.0.2.1, by its image's PE timestamp and size.
+    const GTA6_V1021: (u32, u32) = (0x6af783d4, 0x0b06d000);
+    /// The byte its watchdog reads and clears as the main loop's tick, in
+    /// the image's `.data` (see the watchdog at title+0x2215a60).
+    const WATCHDOG_TICK: usize = 0x71b6331;
+    let off = std::env::var("VICTORY_NO_TICK").is_ok_and(|v| v == "1");
+    if !off && (info.timestamp, info.size_of_image) == GTA6_V1021 {
+        vec![(WATCHDOG_TICK, 1)]
+    } else {
+        Vec::new()
+    }
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.

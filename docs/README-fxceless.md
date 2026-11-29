@@ -311,7 +311,8 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_LOG=<target>=debug,...` | debug and trace output |
 | `VICTORY_STACKS=20,60` | every thread's stack at those seconds |
 | `VICTORY_WATCH=<rva>,...` | logs a title u32 when it changes |
-| `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
+| `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say); also read by a release build |
+| `VICTORY_NO_TICK=1` | do not poke the known build's watchdog tick by default (see below) |
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
@@ -329,6 +330,15 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.
+
+`VICTORY_POKE` (and `VICTORY_NO_TICK`, below) are read by a plain release
+build as well. With no `VICTORY_POKE` set, the image of GTA VI 1.0.2.1 (by
+its PE timestamp and size) has its watchdog tick poked by default: on a
+cold shader cache the prologue's prestream runs longer than the title's
+30-second main-loop watchdog, and the title would otherwise end the run
+with a null write (`0xc0000005` at title+0x23cf683) instead of finishing
+the load. `VICTORY_NO_TICK=1` turns that off; `VICTORY_POKE=<rva>:<byte>`
+replaces it with pokes of your own.
 
 ## License
 
