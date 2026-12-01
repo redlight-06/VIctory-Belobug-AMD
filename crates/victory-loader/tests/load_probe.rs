@@ -96,6 +96,14 @@ fn host(dll: &str, name: &str) -> Option<usize> {
     }
 }
 
+// The fixture delay-loads `victory-probe-delayed.dll` with MSVC's
+// `/DELAYLOAD` (see `tests/fixtures/hle-probe/build.rs`). The GNU toolchain
+// has no delay-loading at all, so off MSVC this test cannot run: it is not a
+// failure of the layer.
+#[cfg_attr(
+    not(target_env = "msvc"),
+    ignore = "the hle-probe fixture needs MSVC's /DELAYLOAD; the GNU toolchain cannot delay-load"
+)]
 #[test]
 fn loads_binds_and_calls_probe() {
     let dll = build_probe();
