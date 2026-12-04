@@ -1,4 +1,4 @@
-﻿# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyCopy'
@@ -133,5 +133,15 @@ $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false))
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
-try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
-finally { Pop-Location; $writer.Dispose() }
+# A caller may have set $ErrorActionPreference to 'Stop'. The title writes its
+# own warnings to stderr (the first one arrives as it loads the FidelityFX
+# DLL), and under 'Stop' the pipeline below turns that record into a
+# terminating error, whose finally block ends the title a moment after it
+# started -- so a launcher that is itself launched from such a script looks
+# like it crashes at startup. Keep this loop on 'Continue'.
+$wasErrorAction = $ErrorActionPreference
+try {
+  $ErrorActionPreference = 'Continue'
+  & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line }
+}
+finally { $ErrorActionPreference = $wasErrorAction; Pop-Location; $writer.Dispose() }
