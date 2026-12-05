@@ -1093,6 +1093,40 @@ pub(crate) fn submission_begins() {
         s.between_kernel += kernel.saturating_sub(k);
         s.between_ours += ours;
     }
+    if std::env::var_os("VICTORY_BETWEEN").is_some() {
+        between_note();
+    }
+}
+
+/// Switched by `VICTORY_BETWEEN=1`: what the submitting thread spends between
+/// submissions, summed over every submitter, told once in so many submissions.
+/// The frame line counts what a submission takes; this is the rest of the
+/// frame, the part a wait for the card would fall into.
+fn between_note() {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const EVERY: u32 = 512;
+    let total: u64 = SUBMITTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, s)| s.between)
+        .sum();
+    let n = AT.fetch_add(1, Relaxed) + 1;
+    if n % EVERY != 0 {
+        return;
+    }
+    let last = LAST.swap(total, Relaxed);
+    let seen = SEEN.fetch_add(1, Relaxed) + 1;
+    tracing::info!(
+        batch = seen,
+        submissions = n,
+        between_ms_a_submission = (total.saturating_sub(last)) as f64 / EVERY as f64 / 1e3,
+        "between submissions, since the start: {} ms, {} us a submission",
+        total / 1_000,
+        total / u64::from(n.max(1))
+    );
 }
 
 /// The submission returns; it waited `lock` microseconds for the
